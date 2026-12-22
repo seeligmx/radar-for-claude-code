@@ -1096,11 +1096,12 @@ async function installHooks(auto = false) {
   if (existed) backupSettings();
   fs.mkdirSync(path.dirname(SETTINGS_PATH), { recursive: true });
   writeSettings(json);
-  // Claude Code reads hooks only when a session starts: one that is already
-  // running keeps writing no markers until it's restarted.
+  // Nobody has to restart anything: a session that is already running takes
+  // changed hooks over from this file by itself, in the panel and in a
+  // terminal (measured against 2.1.337 and 2.1.355).
   vscode.window.showInformationMessage(
     (auto ? 'Hooks updated' : 'Hooks installed') +
-      '. Backup saved. Claude loads hooks at session start, so restart any session that is already running.'
+      '. Backup saved. Claude sessions already running pick them up, no restart needed.'
   );
 }
 
