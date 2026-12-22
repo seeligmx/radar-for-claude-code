@@ -632,13 +632,12 @@ function shortReason(text) {
 // turn, which is exactly what Radar must not report.
 let lastToolFailed = false;
 // What the transcript says about each session, by session id. Several sessions
-// can work in one project: the end of a turn has to be judged by its own
-// transcript, not by whichever was read last, and an Esc in one of them is
-// no reason to take down a marker the other still stands for.
+// can work in one project, and the end of a turn has to be judged by its own
+// transcript, not by whichever was read last.
 const turnMemory = new Map();
 function memoryOf(sessionId) {
   let mem = turnMemory.get(sessionId);
-  if (!mem) turnMemory.set(sessionId, (mem = { failed: false, interrupt: false, spokeAt: 0 }));
+  if (!mem) turnMemory.set(sessionId, (mem = { failed: false, spokeAt: 0 }));
   return mem;
 }
 
@@ -688,7 +687,11 @@ function scanTranscriptLine(line, notBefore = 0, mem = undefined) {
     if (!b || typeof b !== 'object') continue;
     if (isInterruptBlock(b)) {
       sawInterrupt = true;
-      if (mem) mem.interrupt = true;
+      // The tool call it cancelled has just come back as an error. The session
+      // may go on from here with a message that waited in the queue, and that
+      // turn has not failed.
+      lastToolFailed = false;
+      if (mem) mem.failed = false;
     }
     if (b.type === 'tool_result') {
       lastToolFailed = b.is_error === true;
@@ -1394,40 +1397,36 @@ async function activate(context) {
     }
     if (sawInterrupt) {
       sawInterrupt = false;
-      // Whose turn it was. With several sessions in the project, one that is
-      // at work and was not interrupted is what the marker stands for, the
-      // way a background agent is (below).
-      const interrupted = new Set();
-      for (const [id, mem] of turnMemory) {
-        if (mem.interrupt) interrupted.add(id);
-        mem.interrupt = false;
-      }
-      const someoneElseAtWork = sessions.some((s) => s.status === 'busy' && !s.below && !interrupted.has(s.sessionId));
-      // Esc ends the turn, not necessarily the work. Since Claude Code 2.1.286
-      // the VS Code panel leaves background agents running on Stop and Esc
-      // (verified live against 2.1.296: the agent worked on for 43 s after
-      // the interrupt, and no hook fired in all that time). They are what the
-      // marker stands for then, so it stays while one is still at it. An
-      // agent that went down with the turn closes its transcript on the
-      // interrupt line and does not count (see agentFinished). Nothing extra
-      // is needed to end this: an agent that finishes or gets stopped wakes
-      // the session with a prompt of its own, and that turn's hooks take over.
+      // Esc ends the turn, not necessarily the work. Another session of the
+      // project can be at it. A message that waited in the queue goes out
+      // right behind the Esc, in a terminal without a prompt hook to say so.
+      // And since Claude Code 2.1.286 the VS Code panel leaves background
+      // agents running on Stop and Esc (verified live against 2.1.296: the
+      // agent worked on for 43 s after the interrupt). All of them read busy,
+      // the session that got the Esc included: its entry is up to date before
+      // the interrupt line is in the transcript (measured against 2.1.341 and
+      // 2.1.355, 12 ms after the Esc in the panel, 70 ms in a terminal, the
+      // line 1 and 100 ms later). An agent that went down with the turn closes
+      // its transcript on the interrupt line and does not count (see
+      // agentFinished). Nothing extra is needed to end this: an agent that
+      // finishes or gets stopped wakes the session with a prompt of its own,
+      // and that turn's hooks take over.
+      const someoneAtWork = sessions.some((s) => s.status === 'busy' && !s.below);
       if (currentLabel === 'working') {
-        if (countActiveAgents() === 0 && !someoneElseAtWork) {
+        if (countActiveAgents() === 0 && !someoneAtWork) {
           clearState();
           return true;
         }
       } else if (!turnOver) {
         // A ⚠️ whose prompt was open: Esc dismissed it, unless a session is
-        // still asking, and then it was a neighbour that got interrupted. The
-        // session that got the Esc can still read waiting for a moment, and
-        // is not asked.
-        if (!sessions.some((s) => s.status === 'waiting' && !s.below && !interrupted.has(s.sessionId))) {
+        // still asking. Then it was a neighbour that got interrupted, or the
+        // message from the queue has come to a prompt of its own.
+        if (!sessions.some((s) => s.status === 'waiting' && !s.below)) {
           if (asking.size > 0) {
             // A question that closed a turn is still owed: ⚠️ stands for it.
             turnOver = true;
-          } else if (someoneElseAtWork) {
-            // A neighbour works on, and the title goes back to that.
+          } else if (someoneAtWork) {
+            // The title goes back to that.
             currentLabel = 'working';
             shellHold = false;
             if (!workingSince) workingSince = Date.now();

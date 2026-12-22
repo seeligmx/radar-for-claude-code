@@ -1460,9 +1460,7 @@ test('question detection can be turned off for the hook as well', async () => {
 // on what is left: a question another session closed on, a neighbour at work,
 // or nothing.
 
-test('a prompt dismissed the moment before a sweep is not left standing', async () => {
-  // The registry follows the Esc by about 0.3 s. A sweep in between reads the
-  // interrupt while the entry still says waiting.
+test('a dismissed prompt leaves nothing behind when nobody works on', async () => {
   mine('busy');
   await hook(`prompt\n\n${SESSION_ID}`);
   sweepTick();
@@ -1470,9 +1468,85 @@ test('a prompt dismissed the moment before a sweep is not left standing', async 
   await hook('waiting');
   assert.match(title, /⚠️/);
   try {
-    appendInterrupt(); // Esc on the prompt, the entry has not followed yet
+    mine('idle'); // the entry comes first, the interrupt line behind it
+    appendInterrupt();
     sweepTick();
-    assert.equal(title, '', 'the transcript says it was dismissed');
+    assert.equal(title, '');
+  } finally {
+    startSession();
+  }
+});
+
+// A message typed while Claude works waits in the queue, and an Esc sends it
+// right away. In a terminal its prompt hook has fired when it was typed, so
+// none comes with the Esc (measured against Claude Code 2.1.341 and 2.1.355).
+// The session just goes on being busy.
+
+const escWithQueue = () => {
+  appendResult(true); // the call it cancelled comes back as an error
+  appendInterrupt();
+  mine('busy');
+};
+
+test('an Esc that sends the next message keeps 💬, and that turn ends on its own terms', async () => {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  sweepTick();
+  try {
+    escWithQueue();
+    sweepTick();
+    assert.match(title, /💬/, 'Claude is at the next message');
+    appendAssistant('Fertig.');
+    mine('idle');
+    await hook(`stop\n${SESSION_ID}`);
+    assert.match(title, /🟢/, 'and the cancelled call is not its failure');
+
+    // The same with an answer so short that no sweep comes in between.
+    await hook(`prompt\n\n${SESSION_ID}`);
+    escWithQueue();
+    appendAssistant('Hallo.');
+    await hook(`stop\n${SESSION_ID}`);
+    assert.match(title, /🟢/);
+
+    // A call that fails after the Esc still counts.
+    await hook(`prompt\n\n${SESSION_ID}`);
+    escWithQueue();
+    appendResult(true);
+    await hook(`stop\n${SESSION_ID}`);
+    assert.match(title, /🔴/);
+  } finally {
+    startSession();
+  }
+});
+
+test('an Esc on a prompt that sends the next message goes back to 💬', async () => {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  sweepTick();
+  mine('waiting', Date.now(), { waitingFor: 'permission prompt' });
+  await hook('waiting');
+  assert.match(title, /⚠️/);
+  try {
+    escWithQueue();
+    sweepTick();
+    assert.match(title, /💬/);
+  } finally {
+    startSession();
+  }
+});
+
+test('a prompt that comes up behind the Esc keeps its ⚠️', async () => {
+  // The message from the queue asks for a permission before the interrupt
+  // line has been read.
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  sweepTick();
+  try {
+    escWithQueue();
+    mine('waiting', Date.now(), { waitingFor: 'permission prompt' });
+    await hook('waiting');
+    sweepTick();
+    assert.match(title, /⚠️/, 'it is open, whatever was dismissed before it');
   } finally {
     startSession();
   }
