@@ -1294,6 +1294,10 @@ async function activate(context) {
   // One in a folder below is not of this window (see liveSessionsHere).
   const othersAtWork = (sessions, sid) => !!sessions && sessions.some((s) => s.status === 'busy' && !s.below && s.sessionId !== sid);
 
+  // Does every session of the project say of itself that it is doing nothing?
+  // One without the field cannot be told, and is taken to be at work.
+  const allAtRest = (sessions) => !!sessions && sessions.length > 0 && sessions.every((s) => s.status === 'idle' || s.status === 'shell');
+
   // What is left once an attention marker has been seen. Usually nothing. A
   // clock that is still running means another session works on (see check()),
   // and then 💬 comes back with it instead of an empty title. Or a command
@@ -1592,6 +1596,13 @@ async function activate(context) {
         }
       }
       if (!LABELS.includes(label)) label = 'stop'; // unexpected content -> treat as done
+      // The hook after a tool call runs async, and a slow one comes in behind
+      // the Esc that ended its turn. The title is clear by then. A 💬 put up now
+      // would count minutes over a session at rest until the next prompt.
+      if (label === 'working' && !reason && currentLabel !== 'working') {
+        const root = projectRoot();
+        if (root && allAtRest(liveSessionsHere(root))) return;
+      }
       const asked = label === 'ask';
       const questions = vscode.workspace.getConfiguration('claudeRadar').get('detectQuestions', true);
       // One ending like the other, what it closed on is looked at below. With

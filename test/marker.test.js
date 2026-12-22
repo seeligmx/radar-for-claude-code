@@ -1781,6 +1781,31 @@ test('an Esc clears the marker right away', async () => {
   }
 });
 
+test('a tool hook that comes in behind the Esc does not bring 💬 back', async () => {
+  // The hook after a tool call runs async. Pressed while it is under way, the
+  // Esc has cleared the title before its marker is there.
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  try {
+    mine('idle');
+    appendInterrupt();
+    await esc();
+    assert.equal(title, '');
+    await hook('working');
+    assert.equal(title, '', 'nobody is at work');
+
+    mine('shell'); // a command it left running does not make it work
+    await hook('working');
+    assert.equal(title, '');
+
+    mine('busy');
+    await hook('working');
+    assert.match(title, /💬/, 'from a session at work it counts');
+  } finally {
+    startSession();
+  }
+});
+
 test('an Esc that sends the next message: its prompt counts, whichever comes in first', async () => {
   // In the panel both hooks start within 10 ms of each other.
   const prompt = () => fs.writeFileSync(markerFile, `prompt\n\n${SESSION_ID}`);
