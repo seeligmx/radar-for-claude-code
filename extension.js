@@ -7,7 +7,8 @@
 // 2. Claude Code hooks write a marker file per event to
 //    ~/.claude/tab-status/<sha256(project path)[0..16]>, content = event
 //    label (working | waiting | stop | ask | error), for 'error' followed by
-//    the reason on a second line.
+//    the reason on a second line. An Esc leaves a note next to it (see the
+//    Interrupt hook).
 // 3. Each window watches only its own file. When an attention event
 //    (needs you | done) shows up and the window is unfocused -> marker in
 //    the title + macOS banner with sound (terminal-notifier, osascript
@@ -42,6 +43,8 @@ const PEEK_MS = 1000; // focused window: show an attention marker briefly, then 
 const ECHO_MS = 10000; // a ⚠️ reported again this soon is the same prompt, not a new one
 const ASKED_GRACE_MS = 5000; // how long a session may still look busy after its closing question (its Stop hooks run)
 const REGISTRY_LAG_MS = 1000; // the registry shows a prompt about 0.3 s after its hook has fired (measured against 2.1.296)
+const ESC_NOTE = '.interrupt'; // the Interrupt hook's file: the marker file's name plus this
+const ESC_SETTLE_MS = 200; // from that note until all that comes with an Esc is there: the transcript line, the next prompt
 
 // One hook per event, each writes an event label into the marker file.
 // MARKER_F computes $f = this project's marker file path, identical to
@@ -162,16 +165,22 @@ const promptMarker =
   `w="\${o%% *}"; s="\${o#* }"; [ "$w" = wake ] || w=""; ` +
   `if [ -n "$s" ]; then printf 'prompt\\n%s\\n%s' "$w" "$s"; elif [ -n "$w" ]; then printf 'prompt\\nwake'; else printf prompt; fi ${WRITE_F}`;
 
+// Esc is no state of its own: what it takes down and what it leaves is for the
+// window to find out (see sweep()). So this hook only says "look now", which
+// used to wait for the next tick, up to ten seconds. It says so in a file of
+// its own. A message that waited in the queue goes out right behind the Esc,
+// and in the panel its prompt hook starts within 10 ms of this one. In a
+// shared file the later of the two wins: that was the Esc, 3 times out of 3,
+// and the title stayed empty while Claude worked (measured against 2.1.355).
+const interruptNote = `${MARKER_F}; f="$f${ESC_NOTE}"; printf interrupt ${WRITE_F}`;
+
 const HOOK_SPECS = [
   // A new prompt shows 'working' like every other event, but with a fresh
   // clock: its own label separates "you just sent something" from the
   // PostToolUse 'working' repeats, which must not reset the time (see
-  // check()). Without it the elapsed time kept running across an interrupted
-  // turn - Esc fires no hook at all (verified against Claude Code 2.1.209:
-  // no Stop, no Notification, nothing), so the old 'working' from the
-  // aborted turn survived into the next one and the title showed minutes
-  // that had never been worked. A wake-up from background work says so and
-  // keeps the clock (see promptMarker).
+  // check()). Without it the elapsed time could run on across an interrupted
+  // turn, and the title showed minutes that had never been worked. A wake-up
+  // from background work says so and keeps the clock (see promptMarker).
   { event: 'UserPromptSubmit', matcher: '', command: promptMarker }, // working, clock restarted unless woken (no banner/sound)
   // Notification fires for more than "needs you": the matcher filters on
   // .notification_type, so list the types that actually wait for the user.
@@ -207,14 +216,15 @@ const HOOK_SPECS = [
   // A failed tool call gets this event instead of PostToolUse; Claude reads
   // the error and carries on, so it is 'working' all the same. Without it, a
   // permission prompt followed by a failing call left ⚠️ standing until the
-  // next successful call. The payload's is_interrupt (Esc while the tool ran)
-  // is of no use here: Claude Code runs these hooks under the turn's abort
-  // signal, so on Esc the hook is cancelled before it can write anything
-  // (verified live against 2.1.258). The sweep catches that case from the
-  // transcript instead.
+  // next successful call. A call cancelled with Esc does not get here, that
+  // one is for Interrupt.
   { event: 'PostToolUseFailure', matcher: '', command: writeMarker('working') },
   { event: 'Stop', matcher: '', command: stopMarker }, // done - unless background work is still running
   { event: 'StopFailure', matcher: '', command: stopFailureMarker }, // the turn died on Claude's side
+  // Esc, the Stop button, a denial that ends the turn. Claude Code knows this
+  // event since 2.1.335. An older one warns about the name each time it starts
+  // in a terminal, which makes that the oldest version to support.
+  { event: 'Interrupt', matcher: '', command: interruptNote },
 ];
 
 // Binaries detected on activation (Apple Silicon / Intel)
@@ -472,9 +482,8 @@ function updateAgentCount() {
 //    marker hangs forever, running clock included. A pid that no longer
 //    answers proves nobody is working in this project.
 // 2. The transcript. sessionId names the JSONL under PROJECTS_DIR, which
-//    records two events no hook reports: the Esc interrupt (Claude Code fires
-//    nothing usable for it, see the PostToolUseFailure note above) and a
-//    failed tool call.
+//    records how the last tool call of a turn went, something its Stop hook
+//    does not know, and the Esc that ended one, should its hook have failed.
 // 3. The session's own state (registryVerdict below): since Claude Code
 //    2.1.269 the registry entry says whether its session is busy, idle or
 //    waiting for you. Written from the CLI's state machine, not from hooks.
@@ -536,7 +545,7 @@ function liveSessionsHere(root) {
 // prompt ('permission prompt', 'input needed'), and statusUpdatedAt stamping
 // the change (read off Claude Code 2.1.273: the CLI maps its own
 // running/requires_action/idle onto these, and only writes on a change). So
-// it also records what no hook reports: Esc during a tool call, a hook that
+// it also records what no hook reports: a turn that ended while its hook
 // never ran, a dialog outside the Notification matcher. `since` is when the
 // marker started: an older entry belongs to an earlier turn, or to a session
 // that has been idle all along, and proves nothing about this one - which is
@@ -1517,15 +1526,17 @@ async function activate(context) {
   // The only recurring scan, and it runs solely while a marker is on display:
   // with an empty title (the normal state) this returns immediately, so an
   // idle window still costs nothing. The sweep goes first - once the marker is
-  // gone there is no agent count left to refresh.
-  const watchTick = setInterval(() => {
+  // gone there is no agent count left to refresh. An Esc brings the next one
+  // forward (see the watcher below).
+  const look = () => {
     if (!currentLabel) {
       if (awaiting) resume();
       return;
     }
     if (sweep()) return;
     if (currentLabel === 'working' && updateAgentCount()) setMarker('working');
-  }, AGENT_POLL_MS);
+  };
+  const watchTick = setInterval(look, AGENT_POLL_MS);
   context.subscriptions.push({ dispose: () => clearInterval(watchTick) });
 
   const file = markerFile();
@@ -1629,13 +1640,11 @@ async function activate(context) {
       // The elapsed time counts from your last prompt: 'prompt' (re)starts
       // the clock unless it is a wake-up (above), the frequent PostToolUse
       // 'working' repeats only start it when it isn't running, and every
-      // other event stops it. Restarting here is what fixes an interrupted
-      // turn: Esc fires no hook, so the clock keeps running until the next
-      // prompt - which is exactly this branch.
+      // other event stops it.
       if (label === 'prompt') {
         // What the turn before left in the transcript is read first, so that
-        // the fresh start below covers it. An Esc fires no hook, and one the
-        // sweep had not read yet counted against the turn this prompt begins.
+        // the fresh start below covers it. An Esc the sweep had not read yet
+        // used to count against the turn this prompt begins.
         const here = projectRoot();
         const live = here ? liveSessionsHere(here) : undefined;
         if (live && live.length > 0) scanTranscripts(live, promptAt);
@@ -1692,7 +1701,17 @@ async function activate(context) {
     };
     const ownName = path.basename(file);
     let debounce;
+    let escTimer;
     const watcher = fs.watch(STATUS_DIR, (eventType, filename) => {
+      if (filename === ownName + ESC_NOTE) {
+        if (!fs.existsSync(file + ESC_NOTE)) return; // this is its removal, below
+        clearTimeout(escTimer);
+        escTimer = setTimeout(() => {
+          fs.rmSync(file + ESC_NOTE, { force: true });
+          look();
+        }, ESC_SETTLE_MS);
+        return;
+      }
       // Only our own project wakes this window; if the filename is missing
       // (macOS rarely omits it) check to be safe
       if (filename && filename !== ownName) return;
@@ -1705,6 +1724,7 @@ async function activate(context) {
     context.subscriptions.push({
       dispose: () => {
         clearTimeout(debounce);
+        clearTimeout(escTimer);
         watcher.close();
       },
     });

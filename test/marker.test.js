@@ -1552,6 +1552,115 @@ test('a prompt that comes up behind the Esc keeps its ⚠️', async () => {
   }
 });
 
+// Claude Code 2.1.335 and newer report an Esc. The hook leaves a note, and the
+// window looks right then: no sweepTick() in any of these.
+
+const escNote = markerFile + '.interrupt';
+// The window takes a file away in the same moment as it acts on it.
+const taken = async (...files) => {
+  for (let i = 0; i < 150 && files.some((f) => fs.existsSync(f)); i++) await sleep(20);
+};
+async function esc() {
+  banners.length = 0;
+  fs.writeFileSync(escNote, 'interrupt');
+  await taken(escNote);
+}
+
+test('an Esc clears the marker right away', async () => {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  try {
+    mine('idle');
+    appendInterrupt();
+    await esc();
+    assert.equal(title, '');
+    assert.equal(banners.length, 0, 'you know that you pressed it');
+    assert.ok(!fs.existsSync(escNote), 'the note is used up');
+
+    mine('busy');
+    await hook(`prompt\n\n${SESSION_ID}`);
+    assert.match(title, /💬/);
+    mine('idle');
+    await esc(); // the line in the transcript is late: the registry will do
+    assert.equal(title, '');
+
+    mine('busy');
+    await hook(`prompt\n\n${SESSION_ID}`);
+    mine('waiting', Date.now(), { waitingFor: 'permission prompt' });
+    await hook('waiting');
+    assert.match(title, /⚠️/);
+    mine('idle');
+    appendInterrupt();
+    await esc();
+    assert.equal(title, '', 'and so it does on an open prompt');
+
+    await esc();
+    assert.equal(title, '', 'with nothing on display there is nothing to do');
+  } finally {
+    startSession();
+  }
+});
+
+test('an Esc that sends the next message: its prompt counts, whichever comes in first', async () => {
+  // In the panel both hooks start within 10 ms of each other.
+  const prompt = () => fs.writeFileSync(markerFile, `prompt\n\n${SESSION_ID}`);
+  const note = () => fs.writeFileSync(escNote, 'interrupt');
+  try {
+    for (const [first, second] of [[prompt, note], [note, prompt]]) {
+      mine('busy');
+      await hook(`prompt\n\n${SESSION_ID}`);
+      later(5);
+      minuteTick();
+      assert.equal(title, '💬 5m ');
+      escWithQueue();
+      first();
+      second();
+      await taken(markerFile, escNote);
+      assert.equal(title, '💬 ', 'Claude is at the next message, on a clock of its own');
+      backToNow();
+    }
+  } finally {
+    backToNow();
+    startSession();
+  }
+});
+
+test('an Esc leaves 💬 to the agents and the neighbour that work on', async () => {
+  await twoSessions();
+  try {
+    otherInterrupt();
+    other('idle');
+    await esc();
+    assert.match(title, /💬/, 'this session is still at it');
+
+    fs.rmSync(otherPidFile, { force: true });
+    startAgent();
+    appendInterrupt(); // the entry stays busy while the agent runs
+    await esc();
+    assert.match(title, /💬 🤖1/);
+  } finally {
+    endAgents();
+    oneSessionAgain();
+  }
+});
+
+test('an Esc on a prompt you have looked at brings 💬 back for the next message', async () => {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  mine('waiting', Date.now(), { waitingFor: 'permission prompt' });
+  await hook('waiting');
+  try {
+    setFocus(true); // seen, still open
+    assert.equal(title, '');
+    escWithQueue();
+    await esc();
+    assert.match(title, /💬/);
+  } finally {
+    setFocus(false);
+    startSession();
+  }
+});
+
 test('a dismissed prompt hands the title back to the neighbour that works on', async () => {
   await twoSessions();
   try {

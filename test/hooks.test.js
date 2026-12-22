@@ -51,8 +51,7 @@ const PATHS = { python3: binDir(['cat', 'grep', 'python3']), neither: binDir(['c
 if (which('jq')) PATHS.jq = binDir(['cat', 'grep', 'jq', 'python3']);
 else console.log('# jq not installed here, the jq branch is not exercised');
 
-function run(event, stdin, PATH) {
-  fs.rmSync(markerFile, { force: true });
+function fire(event, stdin, PATH) {
   const spec = HOOK_SPECS.find((s) => s.event === event);
   assert.ok(spec, `no hook for ${event}`);
   const r = spawnSync('/bin/sh', ['-c', spec.command], {
@@ -60,6 +59,11 @@ function run(event, stdin, PATH) {
     env: { HOME, PATH, CLAUDE_PROJECT_DIR: PROJECT },
   });
   assert.equal(r.status, 0, r.stderr.toString());
+}
+
+function run(event, stdin, PATH) {
+  fs.rmSync(markerFile, { force: true });
+  fire(event, stdin, PATH);
   return fs.readFileSync(markerFile, 'utf8');
 }
 
@@ -178,6 +182,19 @@ for (const [name, PATH] of Object.entries(PATHS)) {
     assert.equal(held([task('monitor'), task('workflow')]), 'working\nbackground');
     assert.equal(held([task('shell'), task('subagent')]), 'working\nbackground');
     assert.equal(run('Stop', 'not json at all', PATH), 'stop', 'a payload nobody can read is a plain done');
+  });
+
+  test(`[${name}] Esc leaves a note next to the marker, and the marker alone`, () => {
+    // The message from the queue goes out with the Esc, and its prompt hook
+    // may have been faster. That marker must survive.
+    fs.writeFileSync(markerFile, 'prompt');
+    const note = markerFile + '.interrupt';
+    fs.rmSync(note, { force: true });
+    fire('Interrupt', JSON.stringify({ session_id: 'x', source: 'user', reason: 'stop' }), PATH);
+    assert.ok(fs.existsSync(note));
+    assert.equal(fs.readFileSync(markerFile, 'utf8'), 'prompt');
+    assert.deepEqual(fs.readdirSync(STATUS).filter((n) => n.includes('.tmp.')), [], 'and nothing half-done');
+    fs.rmSync(note);
   });
 
   test(`[${name}] a turn that died on Claude's side writes error plus the reason`, () => {
