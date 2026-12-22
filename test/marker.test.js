@@ -135,10 +135,10 @@ const setStatus = (status, at = Date.now(), extra = {}) =>
 
 const userLine = (blocks) => JSON.stringify({ type: 'user', message: { role: 'user', content: blocks } }) + '\n';
 const appendInterrupt = () => fs.appendFileSync(transcript, userLine([{ type: 'text', text: '[Request interrupted by user]' }]));
-const appendAssistant = (text) =>
+const appendAssistant = (text, timestamp = undefined) =>
   fs.appendFileSync(
     transcript,
-    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } }) + '\n'
+    JSON.stringify({ type: 'assistant', timestamp, message: { role: 'assistant', content: [{ type: 'text', text }] } }) + '\n'
   );
 const appendResult = (isError) =>
   fs.appendFileSync(transcript, userLine([{ type: 'tool_result', tool_use_id: 't', content: 'x', ...(isError ? { is_error: true } : {}) }]));
@@ -982,7 +982,7 @@ test('a turn is judged by its own transcript, not by a neighbour\'s', async () =
     await hook(`stop\n${SESSION_ID}`);
     assert.match(title, /🟢/, 'and its closing words are its own');
 
-    await hook(`stop\n${OTHER_ID}`);
+    await hook(`ask\n${OTHER_ID}`);
     assert.match(title, /⚠️/, 'the neighbour did end on its question');
 
     await hook(`prompt\n\n${OTHER_ID}`);
@@ -1080,7 +1080,7 @@ test('a closing question keeps its ⚠️ until that session is prompted again',
   try {
     appendAssistant('Soll ich das so machen?');
     mine('idle');
-    await hook(`stop\n${SESSION_ID}`);
+    await hook(`ask\n${SESSION_ID}`);
     assert.match(title, /⚠️/);
     await hook('working'); // the neighbour's tool call
     assert.match(title, /⚠️/, 'the question is still open');
@@ -1281,7 +1281,7 @@ test('a session sent back to work after its closing question gives the ⚠️ up
   await hook(`prompt\n\n${SESSION_ID}`);
   try {
     appendAssistant('Soll ich weitermachen?');
-    await hook(`stop\n${SESSION_ID}`); // the registry says busy: its Stop hooks are still running
+    await hook(`ask\n${SESSION_ID}`); // the registry says busy: its Stop hooks are still running
     assert.match(title, /⚠️/);
     await hook('working'); // a tool call next door, within that moment
     assert.match(title, /⚠️/, 'too early to tell');
@@ -1293,7 +1293,7 @@ test('a session sent back to work after its closing question gives the ⚠️ up
 
     backToNow();
     appendAssistant('Und jetzt?');
-    await hook(`stop\n${SESSION_ID}`);
+    await hook(`ask\n${SESSION_ID}`);
     assert.match(title, /⚠️/);
     later(1);
     appendAssistant('Weiter im Text.');
@@ -1302,7 +1302,7 @@ test('a session sent back to work after its closing question gives the ⚠️ up
 
     backToNow();
     appendAssistant('Noch eine Frage?');
-    await hook(`stop\n${SESSION_ID}`);
+    await hook(`ask\n${SESSION_ID}`);
     appendAssistant('Fertig.');
     await hook(`stop\n${SESSION_ID}`); // its next ending is the one that counts
     assert.match(title, /🟢/);
@@ -1387,7 +1387,7 @@ test('a closing question outlasts Stop hooks that take their time', async () => 
   await hook(`prompt\n\n${SESSION_ID}`);
   try {
     appendAssistant('Soll ich das so machen?');
-    await hook(`stop\n${SESSION_ID}`); // the registry still says busy
+    await hook(`ask\n${SESSION_ID}`); // the registry still says busy
     assert.match(title, /⚠️/);
 
     later(0.2); // twelve seconds on, a hook is still at it
@@ -1399,6 +1399,57 @@ test('a closing question outlasts Stop hooks that take their time', async () => 
     assert.match(title, /⚠️/, 'and the question still waits for its answer');
   } finally {
     backToNow();
+    startSession();
+  }
+});
+
+// In a terminal the closing line reaches the transcript 70 to 90 ms after the
+// Stop hook has started, and the window has looked by then (measured against
+// Claude Code 2.1.355). So the hook says what the turn closed on.
+
+test('a closing question shows before its line is in the transcript', async () => {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  appendAssistant('Ich schaue nach.');
+  try {
+    const written = new Date().toISOString();
+    await hook(`ask\n${SESSION_ID}`);
+    assert.match(title, /⚠️/);
+    assert.match(bannerText(), /Needs you/);
+
+    appendAssistant('Soll ich das so machen?', written); // and here it comes
+    later(0.2); // a Stop hook of the user's own keeps the session busy
+    sweepTick();
+    assert.match(title, /⚠️/, 'the question itself is no sign of new work');
+
+    appendAssistant('Dann mache ich weiter.', new Date(Date.now()).toISOString());
+    sweepTick();
+    assert.match(title, /💬/, 'a line written after it is');
+  } finally {
+    backToNow();
+    startSession();
+  }
+});
+
+test('what the transcript has so far does not make a question of a plain ending', async () => {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  appendAssistant('Wo liegt die Datei?'); // thinking aloud, the last line so far
+  await hook(`stop\n${SESSION_ID}`);
+  assert.match(title, /🟢/);
+  startSession();
+});
+
+test('question detection can be turned off for the hook as well', async () => {
+  settings['claudeRadar.detectQuestions'] = false;
+  try {
+    mine('busy');
+    await hook(`prompt\n\n${SESSION_ID}`);
+    await hook(`ask\n${SESSION_ID}`);
+    assert.match(title, /🟢/);
+    assert.match(bannerText(), /Done/);
+  } finally {
+    delete settings['claudeRadar.detectQuestions'];
     startSession();
   }
 });
@@ -1448,7 +1499,7 @@ test('a dismissed prompt leaves a closing question that is still owed', async ()
   try {
     appendAssistant('Soll ich das so machen?');
     mine('idle');
-    await hook(`stop\n${SESSION_ID}`);
+    await hook(`ask\n${SESSION_ID}`);
     assert.match(title, /⚠️/);
     other('waiting', Date.now(), { waitingFor: 'permission prompt' });
     await hook('waiting'); // the neighbour asks for a permission
@@ -1471,7 +1522,7 @@ test('a prompt answered elsewhere is noticed after a question came and went', as
     await hook('waiting'); // the neighbour's prompt
     appendAssistant('Soll ich das so machen?');
     mine('idle');
-    await hook(`stop\n${SESSION_ID}`); // a question on top of it
+    await hook(`ask\n${SESSION_ID}`); // a question on top of it
     mine('busy');
     await hook(`prompt\n\n${SESSION_ID}`); // answered
     assert.match(title, /⚠️/, 'the prompt next door is still open');

@@ -114,6 +114,25 @@ for (const [name, PATH] of Object.entries(PATHS)) {
     assert.equal(stop({ session_id: 42 }), 'stop', 'not a string: no id');
   });
 
+  test(`[${name}] Stop: a turn that closes on a question says so`, () => {
+    const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const ended = (text, more = {}) => run('Stop', JSON.stringify({ session_id: sid, last_assistant_message: text, ...more }), PATH);
+    const ask = parser ? `ask\n${sid}` : 'stop';
+    const plain = parser ? `stop\n${sid}` : 'stop';
+    assert.equal(ended('Soll ich das so machen?'), ask);
+    assert.equal(ended('Zwei Wege gefunden.\n\nSoll ich den ersten nehmen?\n\n   \n'), ask, 'blank lines do not hide it');
+    assert.equal(ended('Warum war das kaputt? Weil der Pfad fehlte.\n\nBehoben.'), plain, 'one in the middle is rhetoric');
+    assert.equal(ended('Warum?\nDarum.'), plain, 'and so is one that closes an earlier line');
+    assert.equal(ended("It's $(whoami), `ls`, \"quoted\", \\ and 100 %s?"), ask, 'text stays text, whatever a shell could make of it');
+    assert.equal(ended('Satz. '.repeat(20000) + '\nWeiter so?'), ask, 'a long answer is read to its end');
+    for (const none of ['', null, undefined, 42, ['Ok?']]) assert.equal(ended(none), plain, `no closing words: ${JSON.stringify(none)}`);
+    assert.equal(
+      ended('Soll ich solange warten?', { background_tasks: [{ type: 'subagent', status: 'running' }] }),
+      parser ? 'working\nbackground' : 'stop',
+      'work in the background holds the marker, as before'
+    );
+  });
+
   test(`[${name}] Stop: done, unless background work is still running`, () => {
     assert.equal(run('Stop', stopPayload([]), PATH), 'stop');
     const sub = stopPayload([{ type: 'subagent', status: 'running' }]);

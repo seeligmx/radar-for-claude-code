@@ -6,8 +6,8 @@
 //    key. In-memory only, no per-window settings writes.
 // 2. Claude Code hooks write a marker file per event to
 //    ~/.claude/tab-status/<sha256(project path)[0..16]>, content = event
-//    label (working | waiting | stop | error), for 'error' followed by the
-//    reason on a second line.
+//    label (working | waiting | stop | ask | error), for 'error' followed by
+//    the reason on a second line.
 // 3. Each window watches only its own file. When an attention event
 //    (needs you | done) shows up and the window is unfocused -> marker in
 //    the title + macOS banner with sound (terminal-notifier, osascript
@@ -35,8 +35,9 @@ const SESSIONS_DIR = path.join(os.homedir(), '.claude', 'sessions');
 const CONTEXT_KEY = 'claudeRadar.status';
 const TITLE_VAR = '${claudeRadarStatus}';
 // 'prompt' is 'working' with a reset clock (see check()), not a state of its
-// own; 'error' comes from StopFailure (see check() for both).
-const LABELS = ['prompt', 'working', 'waiting', 'stop', 'error'];
+// own; 'ask' is a 'stop' that closed on a question (see the Stop hook);
+// 'error' comes from StopFailure (see check() for all three).
+const LABELS = ['prompt', 'working', 'waiting', 'stop', 'ask', 'error'];
 const PEEK_MS = 1000; // focused window: show an attention marker briefly, then hide it
 const ECHO_MS = 10000; // a ⚠️ reported again this soon is the same prompt, not a new one
 const ASKED_GRACE_MS = 5000; // how long a session may still look busy after its closing question (its Stop hooks run)
@@ -100,20 +101,30 @@ const writeMarker = (label) => `${MARKER_F}; printf '%s' "${label}" ${WRITE_F}`;
 // marker file. The window has to know whose turn ended to read that
 // session's transcript and not a neighbour's, and whose prompt it was to
 // leave the others' state alone. Every hook payload carries .session_id
-// (measured against 2.1.322). The parsers print "<what> <session>" on one
-// line, which the shell splits at the space; the id is reduced to the
-// characters a uuid can have. An extension older than the hook reads only
-// the first line of such a marker and loses nothing.
+// (measured against 2.1.322). The parsers print "<what> <ending> <session>"
+// on one line, which the shell splits at the spaces; the id is reduced to
+// the characters a uuid can have. An extension older than the hook reads
+// only the first line of such a marker and loses nothing.
+//
+// A turn that closes on a question ends as 'ask' instead of 'stop'. The hook
+// reads that off .last_assistant_message, since the transcript is late: in a
+// terminal the closing line gets there 70 to 90 ms after the hook has
+// started. The window had looked by then, and 11 of 12 questions showed as
+// done (measured against 2.1.355; 17 to 48 ms in the panel). The last line
+// that is not empty decides, as in endsWithQuestion() below. An extension
+// that does not know 'ask' takes it for a 'stop' and asks the transcript.
 const SID_JQ = `(.session_id // "" | if type == "string" then gsub("[^0-9A-Za-z_-]"; "") else "" end)`;
 const SID_PY = `s=d.get("session_id");s="".join(c for c in s if c.isalnum() or c in "-_") if isinstance(s,str) else ""`;
-const HELD_JQ = `([(.background_tasks // [])[]? | select((.status // .state) as $s | $s=="running" or $s=="in_progress" or $s=="pending")] | if any(.[]; .type != "shell") then "background" elif $a=="1" and length>0 then "shell" else "" end) + " " + ${SID_JQ}`;
-const HELD_PY = `import sys,json,os;d=json.load(sys.stdin);ts=[t for t in (d.get("background_tasks") or []) if (t.get("status") or t.get("state")) in ("running","in_progress","pending")];h="background" if any(t.get("type")!="shell" for t in ts) else "shell" if ts and os.environ.get("A")=="1" else "";${SID_PY};print(h+" "+s)`;
+const ENDING_JQ = `(if (.last_assistant_message | type) == "string" and (.last_assistant_message | test("\\\\?\\\\s*\\\\z")) then "ask" else "stop" end)`;
+const ENDING_PY = `m=d.get("last_assistant_message");e="ask" if isinstance(m,str) and m.rstrip().endswith("?") else "stop"`;
+const HELD_JQ = `([(.background_tasks // [])[]? | select((.status // .state) as $s | $s=="running" or $s=="in_progress" or $s=="pending")] | if any(.[]; .type != "shell") then "background" elif $a=="1" and length>0 then "shell" else "" end) + " " + ${ENDING_JQ} + " " + ${SID_JQ}`;
+const HELD_PY = `import sys,json,os;d=json.load(sys.stdin);ts=[t for t in (d.get("background_tasks") or []) if (t.get("status") or t.get("state")) in ("running","in_progress","pending")];h="background" if any(t.get("type")!="shell" for t in ts) else "shell" if ts and os.environ.get("A")=="1" else "";${SID_PY};${ENDING_PY};print(h+" "+e+" "+s)`;
 const stopMarker =
   `${MARKER_F}; in="$(cat)"; o=""; a=0; [ -f "$d/.shell-keeps-working" ] && a=1; ` +
   `if command -v jq >/dev/null 2>&1; then o="$(printf '%s' "$in" | jq -r --arg a "$a" '${HELD_JQ}' 2>/dev/null)"; ` +
   `elif command -v python3 >/dev/null 2>&1; then o="$(printf '%s' "$in" | A="$a" python3 -c '${HELD_PY}' 2>/dev/null)"; fi; ` +
-  `h="\${o%% *}"; s="\${o#* }"; ` +
-  `case "$h" in background|shell) printf 'working\\n%s' "$h";; *) if [ -n "$s" ]; then printf 'stop\\n%s' "$s"; else printf stop; fi;; esac ${WRITE_F}`;
+  `h="\${o%% *}"; e="\${o#* }"; s="\${e#* }"; e="\${e%% *}"; ` +
+  `case "$h" in background|shell) printf 'working\\n%s' "$h";; *) if [ -n "$s" ]; then printf '%s\\n%s' "$e" "$s"; else printf stop; fi;; esac ${WRITE_F}`;
 
 // The turn died on Claude's side: a spend limit, a 529, an expired session, a
 // connection lost mid-response. Claude Code ends it with StopFailure instead
@@ -597,6 +608,7 @@ let sawInterrupt = false;
 // just as much as a permission prompt does, but Claude Code reports it as a
 // plain Stop - so the marker used to say "done" and the question sat there
 // unanswered. Measured over 7528 real turn endings, 3 % close with a question.
+// Only asked where the hook could not tell (no jq, no python3, see ENDING_JQ).
 let lastAssistantText = '';
 // Squeeze the message of a turn that died on Claude's side (from the
 // StopFailure payload) into a banner subtitle. Deliberately generic: the
@@ -612,14 +624,14 @@ function shortReason(text) {
 // the turn" marks 6 % - mostly failures Claude recovered from in the same
 // turn, which is exactly what Radar must not report.
 let lastToolFailed = false;
-// The same three once more per session, by session id. Several sessions can
-// work in one project: the end of a turn has to be judged by its own
+// What the transcript says about each session, by session id. Several sessions
+// can work in one project: the end of a turn has to be judged by its own
 // transcript, not by whichever was read last, and an Esc in one of them is
 // no reason to take down a marker the other still stands for.
 const turnMemory = new Map();
 function memoryOf(sessionId) {
   let mem = turnMemory.get(sessionId);
-  if (!mem) turnMemory.set(sessionId, (mem = { text: '', failed: false, interrupt: false }));
+  if (!mem) turnMemory.set(sessionId, (mem = { failed: false, interrupt: false, spokeAt: 0 }));
   return mem;
 }
 
@@ -652,14 +664,14 @@ function scanTranscriptLine(line, notBefore = 0, mem = undefined) {
     // words. (The StopFailure hook reports them, not the transcript.)
     if (d.isApiErrorMessage === true) return;
     // A line of its own shows a session at work, also after it closed on a
-    // question (see movedOn).
-    if (mem) mem.spoke = true;
+    // question (see movedOn). When it was written counts, not when it is read:
+    // the line of the question itself can come in after its marker.
+    if (mem) mem.spokeAt = Date.parse(d.timestamp) || Date.now();
     // Claude splits one message across several lines, one per content block,
     // so the last text block seen is the turn's closing text.
     for (const b of content) {
       if (b && b.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '') {
         lastAssistantText = b.text;
-        if (mem) mem.text = b.text;
       }
     }
     return;
@@ -1295,8 +1307,8 @@ async function activate(context) {
     let dropped = false;
     for (const [id, at] of asking) {
       const s = sessions && sessions.find((x) => x.sessionId === id);
-      const spoke = (turnMemory.get(id) || {}).spoke;
-      if (s && s.status === 'busy' && spoke && Date.now() - at > ASKED_GRACE_MS) dropped = asking.delete(id);
+      const { spokeAt = 0 } = turnMemory.get(id) || {};
+      if (s && s.status === 'busy' && spokeAt > at && Date.now() - at > ASKED_GRACE_MS) dropped = asking.delete(id);
     }
     return dropped;
   };
@@ -1536,7 +1548,7 @@ async function activate(context) {
           const [sentBy = '', session = ''] = rest.split('\n');
           reason = sentBy.trim();
           sid = session.trim();
-        } else if (label === 'stop') {
+        } else if (label === 'stop' || label === 'ask') {
           sid = rest.trim();
         } else {
           reason = rest.trim();
@@ -1549,6 +1561,8 @@ async function activate(context) {
         }
       }
       if (!LABELS.includes(label)) label = 'stop'; // unexpected content -> treat as done
+      const asked = label === 'ask';
+      if (asked) label = 'stop'; // one ending like the other, what it closed on is looked at below
       awaiting = 0; // whatever was pending, this event says where things stand
       // Stop and StopFailure end a turn, whatever marker comes of it below.
       const turnEnded = label === 'stop' || label === 'error';
@@ -1584,14 +1598,14 @@ async function activate(context) {
         // decides and nobody else's: with two sessions in a project, a clean
         // ending showed 🔴 because the neighbour's last tool call had failed.
         const mem = sid ? turnMemory.get(sid) : undefined;
-        const closing = sid ? (mem ? mem.text : '') : lastAssistantText;
         const failed = sid ? !!mem && mem.failed : lastToolFailed;
+        // A hook that names the session has read its closing words as well.
+        const question = asked || (!sid && endsWithQuestion(lastAssistantText));
         // A question wins over a failure: both send you to the window, but
         // "answer me" is the more accurate instruction than "look at this".
-        if (vscode.workspace.getConfiguration('claudeRadar').get('detectQuestions', true) && endsWithQuestion(closing)) {
+        if (vscode.workspace.getConfiguration('claudeRadar').get('detectQuestions', true) && question) {
           label = 'waiting';
           if (sid) asking.set(sid, Date.now());
-          if (mem) mem.spoke = false; // what it says from here on is news
         } else if (failed) {
           label = 'error';
         }
