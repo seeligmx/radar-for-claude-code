@@ -45,6 +45,7 @@ const ASKED_GRACE_MS = 5000; // how long a session may still look busy after its
 const REGISTRY_LAG_MS = 1000; // the registry shows a prompt about 0.3 s after its hook has fired (measured against 2.1.296)
 const ESC_NOTE = '.interrupt'; // the Interrupt hook's file: the marker file's name plus this
 const ESC_SETTLE_MS = 200; // from that note until all that comes with an Esc is there: the transcript line, the next prompt
+const NEXT_UP_MS = 500; // from a Stop with a message waiting until the registry shows what became of it
 
 // One hook per event, each writes an event label into the marker file.
 // MARKER_F computes $f = this project's marker file path, identical to
@@ -657,13 +658,27 @@ function memoryOf(sessionId) {
   return mem;
 }
 
-function scanTranscriptLine(line, notBefore = 0, mem = undefined) {
+// Messages sent while Claude works wait in a queue, and the transcript has a
+// line for each that joins it and one for where it went: taken in by the
+// running turn ('remove') or up next ('dequeue'). They pair up (3,766 of
+// 3,766 in 295 transcripts). By session id: how many wait, and when the last
+// one went up next. Not part of turnMemory, since a prompt clears that, and
+// in a terminal the prompt hook of a waiting message fires as it is typed.
+const queues = new Map();
+function queueOf(sessionId) {
+  let queue = queues.get(sessionId);
+  if (!queue) queues.set(sessionId, (queue = { waiting: 0, nextAt: 0 }));
+  return queue;
+}
+
+function scanTranscriptLine(line, notBefore = 0, mem = undefined, queue = undefined) {
   // Cheap pre-filter. tool_result also has to pass when it succeeded, that is
   // what resets lastToolFailed.
   if (
     !line.includes('tool_result') &&
     !line.includes('Request interrupted') &&
-    !line.includes('"assistant"')
+    !line.includes('"assistant"') &&
+    !line.includes('"queue-operation"')
   ) {
     return;
   }
@@ -678,6 +693,13 @@ function scanTranscriptLine(line, notBefore = 0, mem = undefined) {
   // or forked session opens with the earlier conversation. A line without a
   // stamp cannot be told from it.
   if (notBefore && !(Date.parse(d.timestamp) >= notBefore)) return;
+  if (d.type === 'queue-operation') {
+    if (!queue) return;
+    if (d.operation === 'enqueue') queue.waiting++;
+    else queue.waiting = d.operation === 'popAll' ? 0 : Math.max(0, queue.waiting - 1);
+    if (d.operation === 'dequeue') queue.nextAt = Date.parse(d.timestamp) || Date.now();
+    return;
+  }
   const content = d.message && d.message.content;
   if (!Array.isArray(content)) return; // a typed prompt is a plain string
 
@@ -766,8 +788,9 @@ function scanTranscripts(sessions, turnStart = 0) {
     if (first && seen > 0) lines.shift();
     const notBefore = first ? turnStart - TURN_MARGIN_MS : 0;
     const mem = memoryOf(s.sessionId);
+    const queue = queueOf(s.sessionId);
     for (const line of lines) {
-      if (line) scanTranscriptLine(line, notBefore, mem);
+      if (line) scanTranscriptLine(line, notBefore, mem, queue);
     }
   }
 }
@@ -1572,8 +1595,10 @@ async function activate(context) {
       let label = '';
       let reason = '';
       let sid = '';
+      let firedAt = 0;
       try {
         const raw = fs.readFileSync(claim, 'utf8');
+        firedAt = fs.statSync(claim).mtimeMs;
         const nl = raw.indexOf('\n');
         label = (nl === -1 ? raw : raw.slice(0, nl)).trim();
         const rest = nl === -1 ? '' : raw.slice(nl + 1);
@@ -1603,6 +1628,43 @@ async function activate(context) {
         const root = projectRoot();
         if (root && allAtRest(liveSessionsHere(root))) return;
       }
+      if (putOff(label, reason, sid, firedAt)) return;
+      take(label, reason, sid);
+    };
+
+    // A turn that ends with a message waiting is not the end of the work:
+    // Claude goes on with that one. In a panel its prompt hook says so right
+    // behind the Stop. In a terminal that hook has fired when the message was
+    // typed, and the Stop raised a done banner over a session at work, with 🟢
+    // up until the next tool call was through. So the Stop is put off until
+    // the registry shows what came of the message: a turn of its own, or
+    // nothing, where it was a command Claude Code handles by itself.
+    const pending = new Map(); // session id -> timer
+    context.subscriptions.push({ dispose: () => pending.forEach((timer) => clearTimeout(timer)) });
+    const putOff = (label, reason, sid, firedAt) => {
+      if (!sid) return false;
+      clearTimeout(pending.get(sid)); // whatever its last Stop waited for, this is what came
+      pending.delete(sid);
+      if (label !== 'stop' && label !== 'ask') return false;
+      const root = projectRoot();
+      const sessions = root ? liveSessionsHere(root) : undefined;
+      if (!sessions || sessions.length === 0) return false;
+      scanTranscripts(sessions, promptAt);
+      // Its line may say already that the message is up. That was after the Stop.
+      const { waiting, nextAt } = queueOf(sid);
+      if (waiting === 0 && nextAt < firedAt) return false;
+      const settleIt = () => {
+        pending.delete(sid);
+        const s = (liveSessionsHere(root) || []).find((x) => x.sessionId === sid);
+        if (s && (s.status === 'busy' || s.status === 'waiting')) take('prompt', '', sid);
+        else take(label, reason, sid);
+      };
+      pending.set(sid, setTimeout(settleIt, NEXT_UP_MS));
+      return true;
+    };
+
+    // What an event means for the marker.
+    const take = (label, reason, sid) => {
       const asked = label === 'ask';
       const questions = vscode.workspace.getConfiguration('claudeRadar').get('detectQuestions', true);
       // One ending like the other, what it closed on is looked at below. With

@@ -1732,6 +1732,112 @@ test('a prompt that comes up behind the Esc keeps its ⚠️', async () => {
   }
 });
 
+// Without an Esc the message goes out when the turn is over. A panel fires its
+// prompt hook then. A terminal has fired it when the message was typed, so the
+// Stop is the last that is heard of it (measured against Claude Code 2.1.355:
+// the entry reads idle for 4 ms and busy again). The transcript has a line for
+// every message that starts to wait, and one for where it went.
+
+// Stamped by the real clock, like the marker files they are measured against.
+const queueLine = (operation, at = realNow()) =>
+  fs.appendFileSync(transcript, JSON.stringify({ type: 'queue-operation', operation, timestamp: new Date(at).toISOString(), sessionId: SESSION_ID }) + '\n');
+// A turn under way in a terminal, and the message typed into it.
+async function typedAhead() {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  sweepTick();
+  await hook(`prompt\n\n${SESSION_ID}`);
+  queueLine('enqueue');
+}
+const NEXT_UP = 600; // the window looks half a second after such a Stop
+
+test('a message sent while Claude works is next: no 🟢 in between', async () => {
+  try {
+    for (const ending of ['stop', 'ask']) {
+      for (const written of ['late', 'early']) {
+        await typedAhead();
+        later(5);
+        fs.writeFileSync(markerFile, `${ending}\n${SESSION_ID}`);
+        // The line that says the message was taken can be there before the
+        // window looks, or not.
+        if (written === 'early') queueLine('dequeue', realNow() + 20);
+        mine('busy');
+        banners.length = 0;
+        await sleep(160);
+        assert.match(title, /💬/, `${ending}, ${written}: nothing is over yet`);
+        if (written === 'late') queueLine('dequeue');
+        await sleep(NEXT_UP);
+        assert.equal(title, '💬 ', 'Claude is at the next message, on a clock of its own');
+        assert.equal(banners.length, 0, 'and has nothing to report');
+
+        appendAssistant('Fertig.');
+        mine('idle');
+        await hook(`stop\n${SESSION_ID}`);
+        assert.match(title, /🟢/, 'that one ends as any other');
+        assert.match(bannerText(), /Done"/);
+        backToNow();
+      }
+    }
+  } finally {
+    backToNow();
+    startSession();
+  }
+});
+
+test('a message Claude took in on the way does not hold up the end', async () => {
+  try {
+    await typedAhead();
+    queueLine('remove'); // it went in with the result of a tool call
+    mine('idle');
+    await hook(`stop\n${SESSION_ID}`);
+    assert.match(title, /🟢/);
+    assert.match(bannerText(), /Done/);
+  } finally {
+    startSession();
+  }
+});
+
+test('a message that starts no turn leaves the ending as it was', async () => {
+  // A command Claude Code handles by itself, /cost for one.
+  try {
+    for (const [ending, shows] of [['stop', /🟢/], ['ask', /⚠️/]]) {
+      await typedAhead();
+      mine('idle');
+      await hook(`${ending}\n${SESSION_ID}`);
+      queueLine('dequeue');
+      await sleep(NEXT_UP);
+      assert.match(title, shows, 'half a second late, and still told');
+      assert.equal(banners.length, 1);
+    }
+  } finally {
+    startSession();
+  }
+});
+
+test('a prompt hook behind the Stop settles it at once', async () => {
+  // The order a panel has.
+  try {
+    mine('busy');
+    await hook(`prompt\n\n${SESSION_ID}`);
+    sweepTick();
+    queueLine('enqueue');
+    await hook(`stop\n${SESSION_ID}`);
+    queueLine('dequeue');
+    assert.match(title, /💬/);
+    await hook(`prompt\n\n${SESSION_ID}`);
+    assert.match(title, /💬/);
+    mine('idle');
+    await hook(`stop\n${SESSION_ID}`);
+    assert.match(title, /🟢/);
+    banners.length = 0;
+    await sleep(NEXT_UP);
+    assert.match(title, /🟢/, 'the first Stop is not heard of again');
+    assert.equal(banners.length, 0);
+  } finally {
+    startSession();
+  }
+});
+
 // Claude Code 2.1.335 and newer report an Esc. The hook leaves a note, and the
 // window looks right then: no sweepTick() in any of these.
 
