@@ -22,14 +22,14 @@
 
 ## Get started
 
-**macOS only** · VS Code ≥ 1.93 · Claude Code ≥ 2.1.247, best with 2.1.269 or newer
+**macOS only** · VS Code ≥ 1.93 · Claude Code ≥ 2.1.335
 
 Install it, and Radar walks you through two steps on first launch. Both are required, no marker shows without them:
 
 1. **Add the status to your window title.**
 2. **Install the Claude hooks.** They go into `~/.claude/settings.json`, with a backup. Your own hooks stay untouched.
 
-Restart any Claude session that is already running, and you're set. Updates keep the hooks current.
+You're set. Claude sessions already running pick the hooks up without a restart, and updates keep them current.
 
 Optional: `terminal-notifier` (Homebrew) makes the banners clickable. Radar offers to install it. Uninstalling? Run **Remove Claude hooks** from the Command Palette first.
 
@@ -49,12 +49,11 @@ Optional: `terminal-notifier` (Homebrew) makes the banners clickable. Radar offe
 
 ## How it works
 
-Claude Code hooks write the current status to a small file per project in `~/.claude/tab-status/`. Each window watches its own file and puts the marker into its title. While a marker shows, Radar checks it against Claude Code's own session registry and transcripts. That is how it notices what no hook reports: an `Esc`, a session that died, a prompt you answered from your phone.
+Claude Code hooks write the current status to a small file per project in `~/.claude/tab-status/`. Each window watches its own file and puts the marker into its title. While a marker shows, Radar checks it against Claude Code's own session registry and transcripts. That is how it notices what no hook reports: a session that died, a prompt you answered from your phone.
 
 ## Good to know
 
 - The marker is emoji text in the title. macOS doesn't allow native tab badges.
-- An `Esc` shows up within 10 s, not instantly: Claude Code fires no hook for it.
 - 🔴 means the turn failed technically. A task Claude says it can't do still ends green.
 - Agents running in Anthropic's cloud aren't counted.
 - Several sessions in one project share one marker. ⚠️ wins until you answer it.

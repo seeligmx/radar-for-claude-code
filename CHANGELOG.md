@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.6.0 - 2026-12-22
+
+- **Feature:** Esc shows at once. The title used to keep 💬 or ⚠️ for up to ten seconds.
+- **Improved:** No need to restart Claude after setup. Sessions already running pick up the hooks.
+- **Fixed:** In a terminal, a closing question shows ⚠️. It almost always ended on 🟢.
+- **Fixed:** In a terminal, a finished turn stays 🟢. After a minute it used to turn into ⚠️, with a second banner.
+- **Fixed:** In a terminal, 💬 stays when you have queued another message. It used to ring and show 🟢 in between, or nothing after Esc.
+- **Fixed:** A Monitor left running no longer holds 💬. The turn ends on 🟢, or on ⏳ with `claudeRadar.shellTasksKeepWorking`.
+- **Fixed:** A question asked while a background command runs shows ⚠️ and rings. With `claudeRadar.shellTasksKeepWorking` it used to hide behind ⏳.
+- **Updated:** Requires Claude Code 2.1.335 or newer.
+
 ## 1.5.0 - 2026-11-11
 
 - **Feature:** Radar keeps track of several Claude sessions in one project. ⚠️ stays until you answer it, an Esc in one session leaves the others' 💬 alone, and the clock runs as long as one of them works.
