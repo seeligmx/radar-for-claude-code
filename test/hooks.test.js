@@ -187,6 +187,14 @@ for (const [name, PATH] of Object.entries(PATHS)) {
   });
 }
 
+test('a notification rings only for what waits for you', () => {
+  const { matcher } = HOOK_SPECS.find((s) => s.event === 'Notification');
+  const rings = (type) => new RegExp(`^(?:${matcher})$`).test(type);
+  for (const type of ['permission_prompt', 'elicitation_dialog', 'elicitation_url_dialog', 'agent_needs_input']) assert.ok(rings(type), type);
+  // idle_prompt comes 60 s after every finished turn in a terminal.
+  for (const type of ['idle_prompt', 'auth_success', 'elicitation_complete', 'elicitation_response', 'agent_completed']) assert.ok(!rings(type), type);
+});
+
 // --- install and reconcile -------------------------------------------------
 
 test('only the per-tool-call hook is async', () => {

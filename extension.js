@@ -175,9 +175,13 @@ const HOOK_SPECS = [
   // Without it, auth_success, elicitation_complete/-response and
   // agent_completed each raised ⚠️ with a Basso - a false alarm for
   // something that had just finished on its own.
+  // idle_prompt is one of those: a terminal session sends it 60 s after every
+  // turn nobody has answered (measured against 2.1.355, the panel never
+  // does), and it turned a 🟢 you had not looked at yet into ⚠️, with a
+  // second banner. A turn that does wait for you says so when it ends.
   {
     event: 'Notification',
-    matcher: 'permission_prompt|idle_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input',
+    matcher: 'permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input',
     command: writeMarker('waiting'),
   },
   { event: 'PermissionRequest', matcher: '', command: writeMarker('waiting') },
