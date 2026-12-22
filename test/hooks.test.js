@@ -137,6 +137,25 @@ for (const [name, PATH] of Object.entries(PATHS)) {
     );
   });
 
+  test(`[${name}] Stop: a question goes before a command that is left running`, () => {
+    const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const ended = (text, ...left) =>
+      run('Stop', JSON.stringify({ session_id: sid, last_assistant_message: text, background_tasks: left.map((type) => ({ type, status: 'running' })) }), PATH);
+    const ask = parser ? `ask\n${sid}` : 'stop';
+    fs.writeFileSync(path.join(STATUS, '.shell-keeps-working'), '');
+    try {
+      const both = parser ? `ask\n${sid}\nshell` : 'stop';
+      assert.equal(ended('Soll ich solange warten?', 'shell'), both, 'and says that the command is there all the same');
+      assert.equal(ended('Soll ich solange warten?', 'monitor'), both, 'a monitor is one, too');
+      assert.equal(ended('Der Server läuft.', 'shell'), parser ? 'working\nshell' : 'stop', 'no question: the command holds the marker');
+      assert.equal(ended('Soll ich solange warten?', 'shell', 'subagent'), parser ? 'working\nbackground' : 'stop', 'an agent goes on without your answer');
+      assert.equal(ended('Soll ich weitermachen?'), ask, 'nothing left running');
+    } finally {
+      fs.unlinkSync(path.join(STATUS, '.shell-keeps-working'));
+    }
+    assert.equal(ended('Soll ich solange warten?', 'shell'), ask, 'setting off: the command does not count');
+  });
+
   test(`[${name}] Stop: done, unless background work is still running`, () => {
     assert.equal(run('Stop', stopPayload([]), PATH), 'stop');
     const sub = stopPayload([{ type: 'subagent', status: 'running' }]);

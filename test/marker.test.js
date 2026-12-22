@@ -1454,6 +1454,186 @@ test('question detection can be turned off for the hook as well', async () => {
   }
 });
 
+// --- a question asked over a command that runs on -------------------------------
+
+// With shellTasksKeepWorking on, the hold for the command used to win, and the
+// question went by behind ⏳, without a banner. Now it is shown first, and the
+// hook adds that a command is left: ⏳ is what remains once you have seen it.
+
+test('a question asked over a running command shows ⚠️, and ⏳ once you have seen it', async () => {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  try {
+    mine('shell'); // what the registry says while a command runs on
+    await hook(`ask\n${SESSION_ID}\nshell`);
+    assert.match(title, /⚠️/);
+    assert.equal(banners.length, 1);
+    assert.match(bannerText(), /Needs you/);
+    sweepTick();
+    assert.match(title, /⚠️/, 'it stands until you look');
+
+    setFocus(true);
+    assert.equal(title, '⏳ ', 'seen, and the command is still running');
+    setFocus(false);
+    assert.equal(title, '⏳ ');
+    mine('idle');
+    sweepTick();
+    assert.equal(title, '⏳ ', 'an idle session is no end of it, as with any other hold');
+
+    await hook(`prompt\n\n${SESSION_ID}`); // your answer
+    assert.equal(title, '💬 ');
+  } finally {
+    setFocus(false);
+    startSession();
+  }
+});
+
+test('the same while you watch: a peek at ⚠️, then ⏳', async () => {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  setFocus(true);
+  try {
+    mine('shell');
+    await hook(`ask\n${SESSION_ID}\nshell`);
+    assert.match(title, /⚠️/);
+    assert.equal(banners.length, 0, 'the window in front does not ring');
+    await sleep(1100);
+    assert.equal(title, '⏳ ');
+  } finally {
+    setFocus(false);
+    startSession();
+  }
+});
+
+test('the end of that command wakes Claude: 💬 with a fresh clock, then 🟢', async () => {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  try {
+    mine('shell');
+    await hook(`ask\n${SESSION_ID}\nshell`);
+    later(12);
+    mine('busy', Date.now());
+    await hook(`prompt\nwake\n${SESSION_ID}`);
+    assert.equal(title, '💬 ');
+    appendAssistant('Der Build ist durch.');
+    await hook(`stop\n${SESSION_ID}`);
+    assert.match(title, /🟢/);
+    setFocus(true);
+    assert.equal(title, '', 'and nothing is left of the hold');
+  } finally {
+    setFocus(false);
+    backToNow();
+    startSession();
+  }
+});
+
+test('with question detection off the command holds its ⏳ as before', async () => {
+  settings['claudeRadar.detectQuestions'] = false;
+  try {
+    mine('busy');
+    await hook(`prompt\n\n${SESSION_ID}`);
+    mine('shell');
+    await hook(`ask\n${SESSION_ID}\nshell`);
+    assert.equal(title, '⏳ ');
+    assert.equal(banners.length, 0, 'a hold never rings');
+    mine('idle');
+    sweepTick();
+    assert.equal(title, '⏳ ');
+  } finally {
+    delete settings['claudeRadar.detectQuestions'];
+    startSession();
+  }
+});
+
+test('a neighbour at work comes before the command', async () => {
+  await twoSessions();
+  try {
+    mine('shell');
+    await hook(`ask\n${SESSION_ID}\nshell`);
+    assert.match(title, /⚠️/);
+    setFocus(true);
+    assert.match(title, /💬/, 'Claude is working, and that is the bigger news');
+    setFocus(false);
+
+    // A permission prompt stops the clock, and without one 💬 has nothing to
+    // come back by. ⏳ is right as well then, an empty title is not.
+    mine('busy');
+    await hook(`prompt\n\n${SESSION_ID}`);
+    mine('waiting', Date.now(), { waitingFor: 'permission prompt' });
+    await hook('waiting');
+    mine('shell'); // allowed, and the turn ends without another tool call
+    await hook(`ask\n${SESSION_ID}\nshell`);
+    assert.match(title, /⚠️/);
+    setFocus(true);
+    assert.equal(title, '⏳ ');
+  } finally {
+    setFocus(false);
+    oneSessionAgain();
+  }
+});
+
+test('a command the neighbour leaves running is there after your question, too', async () => {
+  await twoSessions();
+  try {
+    mine('idle');
+    await hook(`ask\n${SESSION_ID}`);
+    other('shell');
+    await hook('working\nshell'); // over there the turn is over, its command runs on
+    assert.match(title, /⚠️/, 'the question is still owed');
+    sweepTick();
+    setFocus(true);
+    assert.equal(title, '⏳ ');
+    setFocus(false);
+    other('idle');
+    sweepTick();
+    assert.equal(title, '⏳ ', 'held like any other');
+  } finally {
+    setFocus(false);
+    oneSessionAgain();
+  }
+});
+
+test('a prompt you have looked at is waited for, whatever command the neighbour leaves', async () => {
+  await twoSessions();
+  try {
+    mine('waiting', Date.now(), { waitingFor: 'permission prompt' });
+    await hook('waiting');
+    other('shell');
+    await hook('working\nshell');
+    assert.match(title, /⚠️/, 'the prompt is still open');
+    sweepTick();
+    setFocus(true);
+    setFocus(false);
+    later(0.1);
+    mine('busy', Date.now()); // allowed, from somewhere else
+    sweepTick();
+    assert.match(title, /💬/, 'the title says so before the tool call is through');
+  } finally {
+    backToNow();
+    oneSessionAgain();
+  }
+});
+
+test('sent back to work over a running command, an ending without a Stop still ends it', async () => {
+  mine('busy');
+  await hook(`prompt\n\n${SESSION_ID}`);
+  appendAssistant('Soll ich das so machen?', new Date(Date.now()).toISOString());
+  try {
+    await hook(`ask\n${SESSION_ID}\nshell`);
+    later(0.2); // a Stop hook has sent Claude on
+    appendAssistant('Dann mache ich weiter.', new Date(Date.now()).toISOString());
+    sweepTick();
+    assert.match(title, /💬/, 'at work again, that is Claude and not just the command');
+    later(1);
+    mine('idle', Date.now());
+    sweepTick();
+    assert.equal(title, '', 'the hold is over with the question it stood behind');
+  } finally {
+    backToNow();
+    startSession();
+  }
+});
+
 // --- a prompt that was dismissed, or answered next to a question ---------------
 
 // Esc on a prompt fires no hook either. What the title shows after it depends

@@ -119,6 +119,12 @@ const writeMarker = (label) => `${MARKER_F}; printf '%s' "${label}" ${WRITE_F}`;
 // done (measured against 2.1.355; 17 to 48 ms in the panel). The last line
 // that is not empty decides, as in endsWithQuestion() below. An extension
 // that does not know 'ask' takes it for a 'stop' and asks the transcript.
+//
+// A question goes before a command that is left running: nothing moves until
+// you answer, and behind ⏳ that went by without a banner. The marker says
+// 'shell' on a third line then, so ⏳ can take over once you have seen the
+// question (see settle()). An agent or a workflow goes on without an answer
+// and keeps its 💬.
 const SID_JQ = `(.session_id // "" | if type == "string" then gsub("[^0-9A-Za-z_-]"; "") else "" end)`;
 const SID_PY = `s=d.get("session_id");s="".join(c for c in s if c.isalnum() or c in "-_") if isinstance(s,str) else ""`;
 const ENDING_JQ = `(if (.last_assistant_message | type) == "string" and (.last_assistant_message | test("\\\\?\\\\s*\\\\z")) then "ask" else "stop" end)`;
@@ -130,7 +136,7 @@ const stopMarker =
   `if command -v jq >/dev/null 2>&1; then o="$(printf '%s' "$in" | jq -r --arg a "$a" '${HELD_JQ}' 2>/dev/null)"; ` +
   `elif command -v python3 >/dev/null 2>&1; then o="$(printf '%s' "$in" | A="$a" python3 -c '${HELD_PY}' 2>/dev/null)"; fi; ` +
   `h="\${o%% *}"; e="\${o#* }"; s="\${e#* }"; e="\${e%% *}"; ` +
-  `case "$h" in background|shell) printf 'working\\n%s' "$h";; *) if [ -n "$s" ]; then printf '%s\\n%s' "$e" "$s"; else printf stop; fi;; esac ${WRITE_F}`;
+  `case "$h/$e" in shell/ask) printf 'ask\\n%s\\nshell' "$s";; background/*|shell/*) printf 'working\\n%s' "$h";; *) if [ -n "$s" ]; then printf '%s\\n%s' "$e" "$s"; else printf stop; fi;; esac ${WRITE_F}`;
 
 // The turn died on Claude's side: a spend limit, a 529, an expired session, a
 // connection lost mid-response. Claude Code ends it with StopFailure instead
@@ -322,7 +328,8 @@ function markerFile() {
 // opt-in elapsed time in the marker (💬 14m).
 let workingSince = null;
 // True while 'working' is held for nothing but a background shell command
-// (the Stop hook says so). Shown with a marker of its own and no clock.
+// (the Stop hook says so), also behind a question that is shown first. Has a
+// marker of its own and no clock.
 let shellHold = false;
 
 // Live count of running subagents (💬 14m 🤖8). Claude Code keeps one
@@ -1288,7 +1295,8 @@ async function activate(context) {
 
   // What is left once an attention marker has been seen. Usually nothing. A
   // clock that is still running means another session works on (see check()),
-  // and then 💬 comes back with it instead of an empty title.
+  // and then 💬 comes back with it instead of an empty title. Or a command
+  // does, behind the question just seen, and that is ⏳.
   const settle = () => {
     asking.clear();
     turnOver = false;
@@ -1399,6 +1407,7 @@ async function activate(context) {
     if (movedOn(sessions) && asking.size === 0 && currentLabel === 'waiting' && turnOver && !sessions.some((s) => s.status === 'waiting')) {
       currentLabel = 'working';
       shellHold = false;
+      backgroundWork = false;
       workingSince = Date.now();
       updateAgentCount();
       setMarker('working');
@@ -1489,8 +1498,9 @@ async function activate(context) {
       }
     }
     // A clock kept running under an attention marker stands for a session
-    // that works on. Once none does, there is nothing to come back to.
-    if (currentLabel !== 'working' && workingSince && !sessions.some((s) => s.status === 'busy' && !s.below)) workingSince = null;
+    // that works on. Once none does, there is nothing to come back to, except
+    // for a command behind a closing question (see settle).
+    if (currentLabel !== 'working' && workingSince && !(turnOver && shellHold) && !sessions.some((s) => s.status === 'busy' && !s.below)) workingSince = null;
     return false;
   };
 
@@ -1552,7 +1562,8 @@ async function activate(context) {
       }
       // First line is the label. What follows depends on it: StopFailure adds
       // its reason, a held 'working' what holds it, a prompt what sent it and
-      // on a third line its session, a plain 'stop' its session.
+      // on a third line its session, a 'stop' its session, and an 'ask' that
+      // plus what is left running.
       let label = '';
       let reason = '';
       let sid = '';
@@ -1566,7 +1577,9 @@ async function activate(context) {
           reason = sentBy.trim();
           sid = session.trim();
         } else if (label === 'stop' || label === 'ask') {
-          sid = rest.trim();
+          const [session = '', left = ''] = rest.split('\n');
+          sid = session.trim();
+          reason = left.trim();
         } else {
           reason = rest.trim();
         }
@@ -1579,7 +1592,10 @@ async function activate(context) {
       }
       if (!LABELS.includes(label)) label = 'stop'; // unexpected content -> treat as done
       const asked = label === 'ask';
-      if (asked) label = 'stop'; // one ending like the other, what it closed on is looked at below
+      const questions = vscode.workspace.getConfiguration('claudeRadar').get('detectQuestions', true);
+      // One ending like the other, what it closed on is looked at below. With
+      // questions turned off, a command that is left holds the marker.
+      if (asked) label = reason === 'shell' && !questions ? 'working' : 'stop';
       awaiting = 0; // whatever was pending, this event says where things stand
       // Stop and StopFailure end a turn, whatever marker comes of it below.
       const turnEnded = label === 'stop' || label === 'error';
@@ -1596,7 +1612,6 @@ async function activate(context) {
       const wake = label === 'prompt' && reason === 'wake' && currentLabel === 'working' && !shellHold && !!workingSince;
       // 'shell' is the same hold with nothing but a background command left.
       shellHold = label === 'working' && reason === 'shell';
-      const heldForBackground = shellHold || (label === 'working' && reason === 'background');
       // The Stop hook can't know whether the turn ended on a failed tool call,
       // so the transcript decides between done and failed. Scanning here and
       // not just on the tick matters: Stop lands milliseconds after the last
@@ -1620,13 +1635,17 @@ async function activate(context) {
         const question = asked || (!sid && endsWithQuestion(lastAssistantText));
         // A question wins over a failure: both send you to the window, but
         // "answer me" is the more accurate instruction than "look at this".
-        if (vscode.workspace.getConfiguration('claudeRadar').get('detectQuestions', true) && question) {
+        if (questions && question) {
           label = 'waiting';
           if (sid) asking.set(sid, Date.now());
+          // A neighbour at work comes before a command: 💬 is next then, as
+          // long as there is a clock to bring it back (see settle).
+          shellHold = reason === 'shell' && !(clockStays && workingSince);
         } else if (failed) {
           label = 'error';
         }
       }
+      backgroundWork = shellHold || (label === 'working' && reason === 'background');
       // How long the run took, read before the state below clears it: the
       // done banner reports it, which is the first thing you want to know
       // when one pops up after you've been away. Empty below a minute.
@@ -1640,7 +1659,8 @@ async function activate(context) {
       // The elapsed time counts from your last prompt: 'prompt' (re)starts
       // the clock unless it is a wake-up (above), the frequent PostToolUse
       // 'working' repeats only start it when it isn't running, and every
-      // other event stops it.
+      // other event stops it. Not where a command holds on behind a question:
+      // the clock is what settle() goes by.
       if (label === 'prompt') {
         // What the turn before left in the transcript is read first, so that
         // the fresh start below covers it. An Esc the sweep had not read yet
@@ -1664,11 +1684,10 @@ async function activate(context) {
         if (sid) turnMemory.delete(sid);
         else turnMemory.clear();
         asking.delete(sid); // prompted again: its question is answered
-      } else if (label === 'working') {
+      } else if (label === 'working' || shellHold) {
         if (!workingSince) workingSince = Date.now();
-      } else {
-        if (!clockStays) workingSince = null;
-        backgroundWork = false;
+      } else if (!clockStays) {
+        workingSince = null;
       }
       const wasWorking = currentLabel === 'working';
       // 'working' is a lasting state and always visible (even in the active
@@ -1682,7 +1701,6 @@ async function activate(context) {
           return; // ⚠️ stands, see stillAsking
         }
         currentLabel = 'working';
-        backgroundWork = heldForBackground;
         clearTimeout(peekTimer); // a running peek must never overwrite a new event
         // Entering 'working' counts agents right away instead of waiting up
         // to a poll tick; the frequent PostToolUse repeats don't re-scan,
