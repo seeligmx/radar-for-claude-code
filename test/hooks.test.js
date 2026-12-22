@@ -164,7 +164,8 @@ for (const [name, PATH] of Object.entries(PATHS)) {
       assert.equal(held([task('shell'), task('shell', 'pending')]), 'working\nshell', 'nothing but commands');
       assert.equal(held([task('shell'), task('subagent')]), 'working\nbackground', 'real work outranks a command');
       assert.equal(held([task('workflow'), task('shell')]), 'working\nbackground', 'in either order');
-      assert.equal(held([task('shell', 'completed'), task('monitor', 'in_progress')]), 'working\nbackground');
+      assert.equal(held([task('shell', 'completed'), task('monitor', 'in_progress')]), 'working\nshell', 'a monitor is a command Claude waits for');
+      assert.equal(held([task('monitor'), task('subagent')]), 'working\nbackground', 'real work outranks that, too');
       assert.equal(held([task('shell', 'completed')]), 'stop', 'a finished command holds nothing');
       assert.equal(held([task(undefined)]), 'working\nbackground', 'no type: an older Claude Code, counts as work');
       assert.equal(held([{ type: 'shell', state: 'running' }]), 'working\nshell', 'state instead of status');
@@ -173,6 +174,8 @@ for (const [name, PATH] of Object.entries(PATHS)) {
     }
     // Setting off: a command never holds, with or without company.
     assert.equal(held([task('shell'), task('shell')]), 'stop');
+    assert.equal(held([task('monitor')]), 'stop', 'nor does a monitor');
+    assert.equal(held([task('monitor'), task('workflow')]), 'working\nbackground');
     assert.equal(held([task('shell'), task('subagent')]), 'working\nbackground');
     assert.equal(run('Stop', 'not json at all', PATH), 'stop', 'a payload nobody can read is a plain done');
   });

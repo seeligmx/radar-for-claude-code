@@ -70,12 +70,15 @@ const writeMarker = (label) => `${MARKER_F}; printf '%s' "${label}" ${WRITE_F}`;
 // the payload contains .last_assistant_message as free text that can contain
 // exactly these status words -> only .background_tasks must be parsed.
 //
-// Type filter: tasks carry .type ('shell' | 'subagent' | 'workflow' |
-// 'monitor' | ...). Subagents/workflows/monitors are finite work that wakes
-// the session again -> they keep 'working'. 'shell' is ambiguous (build or
+// Type filter: tasks carry .type ('shell' | 'monitor' | 'subagent' |
+// 'workflow' | ...). Subagents and workflows are finite work that wakes the
+// session again -> they keep 'working'. 'shell' is ambiguous (build or
 // long-lived server) and therefore does NOT count as work by default, else a
 // dev/preview server started by Claude would hold 💬 indefinitely and
-// suppress the done banner. To make shell tasks count, turn on the
+// suppress the done banner. A 'monitor' is a command as well, with Claude
+// waiting for its output, and goes the same way. Claude Code up to 2.1.328
+// reported it as 'shell'; under its own name it had come to hold a 💬 that
+// counted minutes over an idle session. To make both count, turn on the
 // shellTasksKeepWorking setting; the extension mirrors it as a flag file in
 // the status dir (the hook string stays static, the toggle takes effect
 // immediately without reinstalling hooks). If .type is missing (older
@@ -88,7 +91,7 @@ const writeMarker = (label) => `${MARKER_F}; printf '%s' "${label}" ${WRITE_F}`;
 // that ended without a Stop. An extension older than the hook ignores the
 // line, check() only reads the first one for the label.
 //
-// The line says 'shell' instead when nothing but shell tasks is left (only
+// The line says 'shell' instead when nothing but commands is left (only
 // possible with the setting on). Radar cannot tell a build that is about to
 // finish from a server that never will, and a 💬 counting minutes over a
 // server claims work nobody is doing. So that hold gets a marker of its own,
@@ -117,8 +120,8 @@ const SID_JQ = `(.session_id // "" | if type == "string" then gsub("[^0-9A-Za-z_
 const SID_PY = `s=d.get("session_id");s="".join(c for c in s if c.isalnum() or c in "-_") if isinstance(s,str) else ""`;
 const ENDING_JQ = `(if (.last_assistant_message | type) == "string" and (.last_assistant_message | test("\\\\?\\\\s*\\\\z")) then "ask" else "stop" end)`;
 const ENDING_PY = `m=d.get("last_assistant_message");e="ask" if isinstance(m,str) and m.rstrip().endswith("?") else "stop"`;
-const HELD_JQ = `([(.background_tasks // [])[]? | select((.status // .state) as $s | $s=="running" or $s=="in_progress" or $s=="pending")] | if any(.[]; .type != "shell") then "background" elif $a=="1" and length>0 then "shell" else "" end) + " " + ${ENDING_JQ} + " " + ${SID_JQ}`;
-const HELD_PY = `import sys,json,os;d=json.load(sys.stdin);ts=[t for t in (d.get("background_tasks") or []) if (t.get("status") or t.get("state")) in ("running","in_progress","pending")];h="background" if any(t.get("type")!="shell" for t in ts) else "shell" if ts and os.environ.get("A")=="1" else "";${SID_PY};${ENDING_PY};print(h+" "+e+" "+s)`;
+const HELD_JQ = `([(.background_tasks // [])[]? | select((.status // .state) as $s | $s=="running" or $s=="in_progress" or $s=="pending")] | if any(.[]; .type != "shell" and .type != "monitor") then "background" elif $a=="1" and length>0 then "shell" else "" end) + " " + ${ENDING_JQ} + " " + ${SID_JQ}`;
+const HELD_PY = `import sys,json,os;d=json.load(sys.stdin);ts=[t for t in (d.get("background_tasks") or []) if (t.get("status") or t.get("state")) in ("running","in_progress","pending")];h="background" if any(t.get("type") not in ("shell","monitor") for t in ts) else "shell" if ts and os.environ.get("A")=="1" else "";${SID_PY};${ENDING_PY};print(h+" "+e+" "+s)`;
 const stopMarker =
   `${MARKER_F}; in="$(cat)"; o=""; a=0; [ -f "$d/.shell-keeps-working" ] && a=1; ` +
   `if command -v jq >/dev/null 2>&1; then o="$(printf '%s' "$in" | jq -r --arg a "$a" '${HELD_JQ}' 2>/dev/null)"; ` +
